@@ -425,7 +425,6 @@ final class InferenceEngine: ObservableObject {
         generationTask = Task { [weak self] in
             guard let self else { return }
             var rawText = ""
-            var rawReasoning = ""
             var tokensPerSec: Double? = nil
             var tokenCount: Int? = nil
 
@@ -440,18 +439,16 @@ final class InferenceEngine: ObservableObject {
                     switch event {
                     case .chunk(let chunk):
                         rawText += chunk
-                    case .reasoning(let thought):
-                        rawReasoning += thought
                     case .info(let info):
                         tokensPerSec = info.tokensPerSecond
                         tokenCount = info.generationTokenCount
-                    case .toolCall:
+                    case .toolCall, .rejectedToolCall:
                         break
                     @unknown default:
                         break
                     }
 
-                    let parsed = ThinkingSplit.split(rawText: rawText, existingReasoning: rawReasoning)
+                    let parsed = ThinkingSplit.split(rawText: rawText, existingReasoning: "")
                     store.updateMessage(id: assistantMessage.id, in: convoID) { msg in
                         msg.content = parsed.content
                         msg.reasoning = parsed.reasoning
@@ -459,7 +456,7 @@ final class InferenceEngine: ObservableObject {
                     }
                 }
 
-                let finalParsed = ThinkingSplit.split(rawText: rawText, existingReasoning: rawReasoning)
+                let finalParsed = ThinkingSplit.split(rawText: rawText, existingReasoning: "")
                 let elapsed = Date().timeIntervalSince(startedAt)
                 store.updateMessage(id: assistantMessage.id, in: convoID) { msg in
                     msg.content = finalParsed.content
@@ -474,7 +471,7 @@ final class InferenceEngine: ObservableObject {
                 self.refreshMemorySnapshot()
             } catch is CancellationError {
                 let elapsed = Date().timeIntervalSince(startedAt)
-                let finalParsed = ThinkingSplit.split(rawText: rawText, existingReasoning: rawReasoning)
+                let finalParsed = ThinkingSplit.split(rawText: rawText, existingReasoning: "")
                 store.updateMessage(id: assistantMessage.id, in: convoID) { msg in
                     msg.content = finalParsed.content
                     msg.reasoning = finalParsed.reasoning
