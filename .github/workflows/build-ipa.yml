@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-ipa:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
 
     steps:
@@ -20,6 +20,8 @@ jobs:
           echo "Using $XCODE_APP"
           sudo xcode-select -s "$XCODE_APP"
           xcodebuild -version
+          swift --version
+          xcodebuild -showComponent MetalToolchain || xcodebuild -downloadComponent MetalToolchain || true
 
       - name: Install XcodeGen
         run: |
@@ -33,12 +35,16 @@ jobs:
 
       - name: Resolve Swift packages
         run: |
+          set -o pipefail
           xcodebuild -resolvePackageDependencies \
             -project LocallyPocket.xcodeproj \
-            -scheme LocallyPocket
+            -scheme LocallyPocket \
+            -skipPackagePluginValidation \
+            -skipMacroValidation 2>&1 | tee resolve.log
 
       - name: Build unsigned Release app for iOS device
         run: |
+          set -o pipefail
           xcodebuild build \
             -project LocallyPocket.xcodeproj \
             -scheme LocallyPocket \
@@ -46,11 +52,13 @@ jobs:
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -derivedDataPath Build/DerivedData \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             SKIP_INSTALL=NO \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
+            AD_HOC_CODE_SIGNING_ALLOWED=YES 2>&1 | tee build.log
 
       - name: Package unsigned IPA (preserving entitlements info)
         run: |
@@ -74,3 +82,14 @@ jobs:
           name: LocallyPocket-Unsigned
           path: LocallyPocket-Unsigned.ipa
           retention-days: 30
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            resolve.log
+            build.log
+          if-no-files-found: ignore
+          retention-days: 7
