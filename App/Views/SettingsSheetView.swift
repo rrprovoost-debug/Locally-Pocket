@@ -42,6 +42,19 @@ struct SettingsSheetView: View {
                         }
                 }
 
+                Section("Agent & Tools") {
+                    Toggle("Agent Mode (Tool Loop)", isOn: $engine.settings.agentModeEnabled)
+                        .onChange(of: engine.settings.agentModeEnabled) { _, _ in
+                            engine.resetSession()
+                        }
+                    LabeledContent("Skills") {
+                        Text("Memory, Web, Docs, JS, Shortcuts")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Manage", value: "Tap ⚡ in header")
+                }
+
                 Section("Thinking & Display") {
                     Toggle("Enable Thinking (Qwen 3.5)", isOn: $engine.settings.enableThinking)
                         .onChange(of: engine.settings.enableThinking) { _, _ in
@@ -144,7 +157,7 @@ struct SettingsSheetView: View {
 
                 Section("Privacy") {
                     LabeledContent("Execution", value: "100% On-Device (MLX)")
-                    LabeledContent("Cloud / Telemetry", value: "None")
+                    LabeledContent("Cloud / Telemetry", value: "None (optional Web tool)")
                     LabeledContent("Model Storage", value: "Local • No iCloud Backup")
                 }
             }

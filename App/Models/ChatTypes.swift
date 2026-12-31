@@ -5,12 +5,57 @@ enum MessageRole: String, Codable {
     case assistant
 }
 
+enum AgentToolStatus: String, Codable, Equatable {
+    case running
+    case awaitingApproval
+    case completed
+    case failed
+    case cancelled
+}
+
+struct AgentToolStep: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var toolName: String
+    var summary: String
+    var status: AgentToolStatus = .running
+    var inputJSON: String = ""
+    var output: String = ""
+
+    var displayTitle: String {
+        switch toolName {
+        case "remember_fact": return "Save Memory"
+        case "recall_memory": return "Recall Memory"
+        case "forget_memory": return "Forget Memory"
+        case "web_search": return "Web Search"
+        case "fetch_page": return "Read Webpage"
+        case "search_docs": return "Search Docs"
+        case "list_docs": return "List Docs"
+        case "eval_js": return "Run JS / Math"
+        case "run_shortcut": return "Run Shortcut"
+        default: return toolName
+        }
+    }
+
+    var iconName: String {
+        switch toolName {
+        case "remember_fact", "recall_memory", "forget_memory": return "brain.head.profile"
+        case "web_search": return "magnifyingglass"
+        case "fetch_page": return "safari"
+        case "search_docs", "list_docs": return "doc.text.magnifyingglass"
+        case "eval_js": return "function"
+        case "run_shortcut": return "play.square.stack.fill"
+        default: return "wrench.and.screwdriver"
+        }
+    }
+}
+
 struct ChatMessage: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var role: MessageRole
     var content: String
     var reasoning: String = ""
     var imagePaths: [String] = []
+    var toolSteps: [AgentToolStep] = []
     var createdAt: Date = Date()
     var modelName: String? = nil
     var tokensPerSecond: Double? = nil
@@ -19,7 +64,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var isStreaming: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, role, content, reasoning, imagePaths, createdAt
+        case id, role, content, reasoning, imagePaths, toolSteps, createdAt
         case modelName, tokensPerSecond, generationTokens, elapsedSeconds
     }
 
@@ -29,6 +74,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         content: String,
         reasoning: String = "",
         imagePaths: [String] = [],
+        toolSteps: [AgentToolStep] = [],
         createdAt: Date = Date(),
         modelName: String? = nil,
         tokensPerSecond: Double? = nil,
@@ -41,12 +87,29 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.content = content
         self.reasoning = reasoning
         self.imagePaths = imagePaths
+        self.toolSteps = toolSteps
         self.createdAt = createdAt
         self.modelName = modelName
         self.tokensPerSecond = tokensPerSecond
         self.generationTokens = generationTokens
         self.elapsedSeconds = elapsedSeconds
         self.isStreaming = isStreaming
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        role = try c.decode(MessageRole.self, forKey: .role)
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning) ?? ""
+        imagePaths = try c.decodeIfPresent([String].self, forKey: .imagePaths) ?? []
+        toolSteps = try c.decodeIfPresent([AgentToolStep].self, forKey: .toolSteps) ?? []
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        modelName = try c.decodeIfPresent(String.self, forKey: .modelName)
+        tokensPerSecond = try c.decodeIfPresent(Double.self, forKey: .tokensPerSecond)
+        generationTokens = try c.decodeIfPresent(Int.self, forKey: .generationTokens)
+        elapsedSeconds = try c.decodeIfPresent(Double.self, forKey: .elapsedSeconds)
+        isStreaming = false
     }
 }
 
@@ -149,6 +212,49 @@ struct AppSettings: Codable, Equatable {
     var systemPrompt: String = SystemPreset.all[0].prompt
     var cacheLimitMB: Int = 256
     var autoClearOnWarning: Bool = true
+
+    // Agent V1 settings
+    var agentModeEnabled: Bool = true
+    var enableMemoryTool: Bool = true
+    var enableWebTool: Bool = true
+    var enableDocsTool: Bool = true
+    var enableJSTool: Bool = true
+    var enableShortcutsTool: Bool = true
+    var maxAgentSteps: Int = 4
+
+    enum CodingKeys: String, CodingKey {
+        case temperature, topP, maxTokens, repetitionPenalty, kvCacheMode, maxKVSize
+        case enableThinking, autoCollapseThinking, showStatsFooter, systemPresetID
+        case systemPrompt, cacheLimitMB, autoClearOnWarning
+        case agentModeEnabled, enableMemoryTool, enableWebTool, enableDocsTool
+        case enableJSTool, enableShortcutsTool, maxAgentSteps
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        temperature = try c.decodeIfPresent(Float.self, forKey: .temperature) ?? 0.7
+        topP = try c.decodeIfPresent(Float.self, forKey: .topP) ?? 0.9
+        maxTokens = try c.decodeIfPresent(Int.self, forKey: .maxTokens) ?? 1024
+        repetitionPenalty = try c.decodeIfPresent(Float.self, forKey: .repetitionPenalty) ?? 1.05
+        kvCacheMode = try c.decodeIfPresent(KVCacheMode.self, forKey: .kvCacheMode) ?? .q8
+        maxKVSize = try c.decodeIfPresent(Int.self, forKey: .maxKVSize) ?? 4096
+        enableThinking = try c.decodeIfPresent(Bool.self, forKey: .enableThinking) ?? true
+        autoCollapseThinking = try c.decodeIfPresent(Bool.self, forKey: .autoCollapseThinking) ?? true
+        showStatsFooter = try c.decodeIfPresent(Bool.self, forKey: .showStatsFooter) ?? true
+        systemPresetID = try c.decodeIfPresent(String.self, forKey: .systemPresetID) ?? "default"
+        systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? SystemPreset.all[0].prompt
+        cacheLimitMB = try c.decodeIfPresent(Int.self, forKey: .cacheLimitMB) ?? 256
+        autoClearOnWarning = try c.decodeIfPresent(Bool.self, forKey: .autoClearOnWarning) ?? true
+        agentModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .agentModeEnabled) ?? true
+        enableMemoryTool = try c.decodeIfPresent(Bool.self, forKey: .enableMemoryTool) ?? true
+        enableWebTool = try c.decodeIfPresent(Bool.self, forKey: .enableWebTool) ?? true
+        enableDocsTool = try c.decodeIfPresent(Bool.self, forKey: .enableDocsTool) ?? true
+        enableJSTool = try c.decodeIfPresent(Bool.self, forKey: .enableJSTool) ?? true
+        enableShortcutsTool = try c.decodeIfPresent(Bool.self, forKey: .enableShortcutsTool) ?? true
+        maxAgentSteps = try c.decodeIfPresent(Int.self, forKey: .maxAgentSteps) ?? 4
+    }
 }
 
 enum ThinkingSplit {

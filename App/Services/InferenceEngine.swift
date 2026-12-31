@@ -32,13 +32,49 @@ final class InferenceEngine: ObservableObject {
     @Published var cacheMemoryMB: Double = 0
     @Published var peakMemoryMB: Double = 0
     @Published var memoryWarningCount: Int = 0
+    @Published var pendingApproval: PendingToolApproval? = nil
 
+    weak var memoryStore: MemoryStore? = nil
+    weak var documentStore: DocumentStore? = nil
+
+    private var approvalContinuations: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var container: ModelContainer? = nil
     private var session: ChatSession? = nil
     private var sessionConversationID: UUID? = nil
     private var generationTask: Task<Void, Never>? = nil
     private var loadTask: Task<Void, Never>? = nil
     private var memoryObserver: NSObjectProtocol? = nil
+
+    func attachStores(memory: MemoryStore, documents: DocumentStore) {
+        memoryStore = memory
+        documentStore = documents
+    }
+
+    func resolveApproval(id: UUID, allow: Bool) {
+        if pendingApproval?.id == id {
+            pendingApproval = nil
+        }
+        if let cont = approvalContinuations.removeValue(forKey: id) {
+            cont.resume(returning: allow)
+        }
+    }
+
+    private func requestToolApproval(_ approval: PendingToolApproval) async -> Bool {
+        await withCheckedContinuation { continuation in
+            approvalContinuations[approval.id] = continuation
+            pendingApproval = approval
+            Haptics.warning()
+        }
+    }
+
+    private func cancelPendingApprovals() {
+        pendingApproval = nil
+        let pending = approvalContinuations
+        approvalContinuations.removeAll()
+        for (_, cont) in pending {
+            cont.resume(returning: false)
+        }
+    }
 
     private let settingsKey = "locally.settings.v1"
     private let customModelsKey = "locally.customModels.v1"
@@ -237,8 +273,17 @@ final class InferenceEngine: ObservableObject {
                 let tokenizerLoader = #huggingFaceTokenizerLoader()
                 let config = ModelConfiguration(id: model.id)
 
+                let progressLock = NSLock()
+                var lastProgressTime = Date.distantPast
                 let progressHandler: @Sendable (Progress) -> Void = { progress in
                     let fraction = min(max(progress.fractionCompleted, 0), 1)
+                    let now = Date()
+                    progressLock.lock()
+                    let shouldEmit = fraction >= 1.0 || now.timeIntervalSince(lastProgressTime) >= 0.12
+                    if shouldEmit { lastProgressTime = now }
+                    progressLock.unlock()
+                    guard shouldEmit else { return }
+
                     Task { @MainActor [weak self] in
                         guard let self, self.loadingModelID == model.id else { return }
                         self.downloadProgress = fraction
@@ -308,10 +353,29 @@ final class InferenceEngine: ObservableObject {
     }
 
     func stopGeneration() {
+        cancelPendingApprovals()
         generationTask?.cancel()
         generationTask = nil
         isGenerating = false
         isBusy = false
+    }
+
+    private func effectiveSystemPrompt() -> String {
+        var sections: [String] = []
+        let base = settings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !base.isEmpty {
+            sections.append(base)
+        }
+        if settings.enableMemoryTool, let memoryBlock = memoryStore?.systemPromptBlock(), !memoryBlock.isEmpty {
+            sections.append(memoryBlock)
+        }
+        if settings.agentModeEnabled {
+            let toolBlock = AgentTools.systemPrompt(for: settings)
+            if !toolBlock.isEmpty {
+                sections.append(toolBlock)
+            }
+        }
+        return sections.joined(separator: "\n\n")
     }
 
     private func makeGenerateParameters() -> GenerateParameters {
@@ -342,7 +406,7 @@ final class InferenceEngine: ObservableObject {
             : nil
         let newSession = ChatSession(
             container,
-            instructions: settings.systemPrompt,
+            instructions: effectiveSystemPrompt(),
             history: history,
             generateParameters: makeGenerateParameters(),
             processing: UserInput.Processing(resize: CGSize(width: 768, height: 768)),
@@ -424,45 +488,146 @@ final class InferenceEngine: ObservableObject {
         let startedAt = Date()
         generationTask = Task { [weak self] in
             guard let self else { return }
-            var rawText = ""
+            var finalDisplayText = ""
+            var combinedReasoning = ""
+            var toolSteps: [AgentToolStep] = []
             var tokensPerSec: Double? = nil
-            var tokenCount: Int? = nil
+            var tokenCount: Int = 0
+            var nextPrompt = displayPrompt
+            var nextImages = imageInputs
+            let maxSteps = self.settings.agentModeEnabled ? max(1, self.settings.maxAgentSteps) : 1
 
             do {
-                let stream = activeSession.streamDetails(
-                    to: displayPrompt,
-                    role: .user,
-                    images: imageInputs
-                )
-                for try await event in stream {
+                for stepIndex in 0..<maxSteps {
                     try Task.checkCancellation()
-                    switch event {
-                    case .chunk(let chunk):
-                        rawText += chunk
-                    case .info(let info):
-                        tokensPerSec = info.tokensPerSecond
-                        tokenCount = info.generationTokenCount
-                    case .toolCall, .rejectedToolCall:
-                        break
-                    @unknown default:
+                    var turnRaw = ""
+                    var turnTokenCount = 0
+
+                    let stream = activeSession.streamDetails(
+                        to: nextPrompt,
+                        role: .user,
+                        images: nextImages
+                    )
+                    nextImages = []
+
+                    for try await event in stream {
+                        try Task.checkCancellation()
+                        switch event {
+                        case .chunk(let chunk):
+                            turnRaw += chunk
+                        case .info(let info):
+                            tokensPerSec = info.tokensPerSecond
+                            turnTokenCount = info.generationTokenCount
+                        case .toolCall, .rejectedToolCall:
+                            break
+                        @unknown default:
+                            break
+                        }
+
+                        let parsed = ThinkingSplit.split(rawText: turnRaw, existingReasoning: combinedReasoning)
+                        let visible = self.settings.agentModeEnabled
+                            ? ToolCallParser.stripForDisplay(parsed.content)
+                            : parsed.content
+                        let display = finalDisplayText.isEmpty || visible.isEmpty
+                            ? (visible.isEmpty ? finalDisplayText : visible)
+                            : finalDisplayText + "\n\n" + visible
+
+                        store.updateMessage(id: assistantMessage.id, in: convoID) { msg in
+                            msg.content = display
+                            msg.reasoning = parsed.reasoning
+                            msg.toolSteps = toolSteps
+                            msg.isStreaming = true
+                        }
+                    }
+
+                    tokenCount += turnTokenCount
+                    let turnParsed = ThinkingSplit.split(rawText: turnRaw, existingReasoning: combinedReasoning)
+                    combinedReasoning = turnParsed.reasoning
+
+                    let toolCall = self.settings.agentModeEnabled
+                        ? ToolCallParser.extractFirst(from: turnParsed.content)
+                        : nil
+
+                    let cleanTurnText = self.settings.agentModeEnabled
+                        ? ToolCallParser.stripForDisplay(turnParsed.content)
+                        : turnParsed.content
+
+                    if !cleanTurnText.isEmpty && toolCall == nil {
+                        finalDisplayText = finalDisplayText.isEmpty
+                            ? cleanTurnText
+                            : finalDisplayText + "\n\n" + cleanTurnText
+                    }
+
+                    guard let call = toolCall, stepIndex < maxSteps - 1 else {
+                        if toolCall != nil && !cleanTurnText.isEmpty {
+                            finalDisplayText = finalDisplayText.isEmpty
+                                ? cleanTurnText
+                                : finalDisplayText + "\n\n" + cleanTurnText
+                        } else if toolCall != nil && finalDisplayText.isEmpty {
+                            finalDisplayText = "Reached max agent steps (\(maxSteps)) before finishing."
+                        }
                         break
                     }
 
-                    let parsed = ThinkingSplit.split(rawText: rawText, existingReasoning: "")
+                    let stepID = UUID()
+                    let initialStatus: AgentToolStatus = call.name == "run_shortcut" ? .awaitingApproval : .running
+                    let newStep = AgentToolStep(
+                        id: stepID,
+                        toolName: call.name,
+                        summary: call.summary,
+                        status: initialStatus,
+                        inputJSON: call.rawJSON,
+                        output: ""
+                    )
+                    toolSteps.append(newStep)
+                    self.statusText = initialStatus == .awaitingApproval
+                        ? "Waiting for permission…"
+                        : "\(newStep.displayTitle)…"
+
                     store.updateMessage(id: assistantMessage.id, in: convoID) { msg in
-                        msg.content = parsed.content
-                        msg.reasoning = parsed.reasoning
+                        msg.content = finalDisplayText
+                        msg.reasoning = combinedReasoning
+                        msg.toolSteps = toolSteps
                         msg.isStreaming = true
                     }
+
+                    let result = await AgentTools.execute(
+                        call: call,
+                        settings: self.settings,
+                        memoryStore: self.memoryStore,
+                        documentStore: self.documentStore,
+                        requestApproval: { [weak self] approval in
+                            guard let self else { return false }
+                            return await self.requestToolApproval(approval)
+                        }
+                    )
+
+                    try Task.checkCancellation()
+
+                    if let idx = toolSteps.firstIndex(where: { $0.id == stepID }) {
+                        toolSteps[idx].status = result.status
+                        toolSteps[idx].output = result.output
+                    }
+
+                    store.updateMessage(id: assistantMessage.id, in: convoID) { msg in
+                        msg.content = finalDisplayText
+                        msg.reasoning = combinedReasoning
+                        msg.toolSteps = toolSteps
+                        msg.isStreaming = true
+                    }
+                    store.saveAfterStream()
+
+                    self.statusText = "Thinking…"
+                    nextPrompt = "<tool_response name=\"\(call.name)\">\n\(result.output)\n</tool_response>"
                 }
 
-                let finalParsed = ThinkingSplit.split(rawText: rawText, existingReasoning: "")
                 let elapsed = Date().timeIntervalSince(startedAt)
                 store.updateMessage(id: assistantMessage.id, in: convoID) { msg in
-                    msg.content = finalParsed.content
-                    msg.reasoning = finalParsed.reasoning
+                    msg.content = finalDisplayText
+                    msg.reasoning = combinedReasoning
+                    msg.toolSteps = toolSteps
                     msg.tokensPerSecond = tokensPerSec
-                    msg.generationTokens = tokenCount
+                    msg.generationTokens = tokenCount > 0 ? tokenCount : nil
                     msg.elapsedSeconds = elapsed
                     msg.isStreaming = false
                 }
@@ -470,11 +635,12 @@ final class InferenceEngine: ObservableObject {
                 self.statusText = "\(model.name) ready • On Device"
                 self.refreshMemorySnapshot()
             } catch is CancellationError {
+                self.cancelPendingApprovals()
                 let elapsed = Date().timeIntervalSince(startedAt)
-                let finalParsed = ThinkingSplit.split(rawText: rawText, existingReasoning: "")
                 store.updateMessage(id: assistantMessage.id, in: convoID) { msg in
-                    msg.content = finalParsed.content
-                    msg.reasoning = finalParsed.reasoning
+                    msg.content = finalDisplayText
+                    msg.reasoning = combinedReasoning
+                    msg.toolSteps = toolSteps
                     msg.elapsedSeconds = elapsed
                     msg.isStreaming = false
                 }
@@ -482,9 +648,11 @@ final class InferenceEngine: ObservableObject {
                 self.statusText = "Stopped • \(model.name) ready"
                 self.refreshMemorySnapshot()
             } catch {
+                self.cancelPendingApprovals()
                 store.updateMessage(id: assistantMessage.id, in: convoID) { msg in
-                    let prefix = msg.content.isEmpty ? "" : msg.content + "\n\n"
+                    let prefix = finalDisplayText.isEmpty ? "" : finalDisplayText + "\n\n"
                     msg.content = prefix + "Error: \(error.localizedDescription)"
+                    msg.toolSteps = toolSteps
                     msg.isStreaming = false
                 }
                 store.saveAfterStream()

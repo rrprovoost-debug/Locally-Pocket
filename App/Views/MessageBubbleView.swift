@@ -50,7 +50,15 @@ struct MessageBubbleView: View {
                 thinkingDisclosure
             }
 
-            if message.content.isEmpty && message.isStreaming && message.reasoning.isEmpty {
+            if !message.toolSteps.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(message.toolSteps) { step in
+                        ToolStepCard(step: step)
+                    }
+                }
+            }
+
+            if message.content.isEmpty && message.isStreaming && message.reasoning.isEmpty && message.toolSteps.isEmpty {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.small)
@@ -71,7 +79,7 @@ struct MessageBubbleView: View {
                 }
             }
 
-            if !message.isStreaming && (!message.content.isEmpty || !message.reasoning.isEmpty) {
+            if !message.isStreaming && (!message.content.isEmpty || !message.reasoning.isEmpty || !message.toolSteps.isEmpty) {
                 footerBar
             }
         }
@@ -164,6 +172,102 @@ struct MessageBubbleView: View {
             }
         }
         .padding(.top, 2)
+    }
+}
+
+private struct ToolStepCard: View {
+    let step: AgentToolStep
+    @State private var expanded = false
+
+    private var accentColor: Color {
+        switch step.status {
+        case .running: return LocallyTheme.accent
+        case .awaitingApproval: return LocallyTheme.warning
+        case .completed: return LocallyTheme.success
+        case .failed: return LocallyTheme.danger
+        case .cancelled: return LocallyTheme.textMuted
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                    expanded.toggle()
+                }
+                Haptics.light()
+            } label: {
+                HStack(spacing: 8) {
+                    if step.status == .running {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(LocallyTheme.accent)
+                    } else {
+                        Image(systemName: statusIcon)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(accentColor)
+                    }
+
+                    Image(systemName: step.iconName)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(LocallyTheme.textSecondary)
+
+                    Text(step.displayTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LocallyTheme.textPrimary)
+
+                    if !step.summary.isEmpty {
+                        Text(step.summary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(LocallyTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(LocallyTheme.textMuted)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !step.inputJSON.isEmpty {
+                        Text("Input: \(step.inputJSON)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(LocallyTheme.textMuted)
+                            .textSelection(.enabled)
+                    }
+                    if !step.output.isEmpty {
+                        Text(step.output)
+                            .font(.system(size: 12))
+                            .foregroundStyle(LocallyTheme.textSecondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            }
+        }
+        .background(LocallyTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(accentColor.opacity(0.28), lineWidth: 0.5)
+        )
+    }
+
+    private var statusIcon: String {
+        switch step.status {
+        case .running: return "ellipsis.circle"
+        case .awaitingApproval: return "hand.raised.fill"
+        case .completed: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        case .cancelled: return "xmark.circle.fill"
+        }
     }
 }
 

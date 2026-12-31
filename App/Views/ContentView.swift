@@ -4,6 +4,8 @@ import PhotosUI
 struct ContentView: View {
     @EnvironmentObject private var engine: InferenceEngine
     @EnvironmentObject private var store: ChatStore
+    @EnvironmentObject private var memoryStore: MemoryStore
+    @EnvironmentObject private var documentStore: DocumentStore
 
     @State private var draft: String = ""
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
@@ -11,6 +13,7 @@ struct ContentView: View {
     @State private var showChatsSheet = false
     @State private var showModelsSheet = false
     @State private var showSettingsSheet = false
+    @State private var showAgentSheet = false
     @FocusState private var composerFocused: Bool
 
     private let starters: [(icon: String, title: String, prompt: String)] = [
@@ -37,6 +40,10 @@ struct ContentView: View {
                     chatScrollView
                 }
 
+                if let approval = engine.pendingApproval {
+                    approvalCard(approval)
+                }
+
                 composerBar
             }
         }
@@ -52,6 +59,12 @@ struct ContentView: View {
         .sheet(isPresented: $showSettingsSheet) {
             SettingsSheetView()
                 .environmentObject(engine)
+        }
+        .sheet(isPresented: $showAgentSheet) {
+            AgentSheetView()
+                .environmentObject(engine)
+                .environmentObject(memoryStore)
+                .environmentObject(documentStore)
         }
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
@@ -107,16 +120,38 @@ struct ContentView: View {
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Button {
+                    composerFocused = false
+                    showAgentSheet = true
+                    Haptics.light()
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(engine.settings.agentModeEnabled ? LocallyTheme.accent : LocallyTheme.textPrimary)
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().strokeBorder(LocallyTheme.border, lineWidth: 0.5))
+                        if !memoryStore.items.isEmpty || !documentStore.documents.isEmpty {
+                            Circle()
+                                .fill(LocallyTheme.success)
+                                .frame(width: 7, height: 7)
+                                .offset(x: -1, y: 1)
+                        }
+                    }
+                }
+                .accessibilityLabel("Agent skills, memory, and docs")
+
                 Button {
                     composerFocused = false
                     showSettingsSheet = true
                     Haptics.light()
                 } label: {
                     Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(LocallyTheme.textPrimary)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 36, height: 36)
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().strokeBorder(LocallyTheme.border, lineWidth: 0.5))
                 }
@@ -130,9 +165,9 @@ struct ContentView: View {
                     Haptics.light()
                 } label: {
                     Image(systemName: "square.and.pencil")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(LocallyTheme.textPrimary)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 36, height: 36)
                         .background(.ultraThinMaterial, in: Circle())
                         .overlay(Circle().strokeBorder(LocallyTheme.border, lineWidth: 0.5))
                 }
@@ -467,6 +502,55 @@ struct ContentView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
         }
+    }
+
+    private func approvalCard(_ approval: PendingToolApproval) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "hand.raised.fill")
+                    .foregroundStyle(LocallyTheme.warning)
+                Text(approval.title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(LocallyTheme.textPrimary)
+                Spacer()
+            }
+            Text(approval.detail)
+                .font(.system(size: 12))
+                .foregroundStyle(LocallyTheme.textSecondary)
+                .lineLimit(4)
+            HStack(spacing: 10) {
+                Button {
+                    engine.resolveApproval(id: approval.id, allow: false)
+                    Haptics.light()
+                } label: {
+                    Text("Deny")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(LocallyTheme.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(LocallyTheme.surfaceHigh, in: Capsule())
+                }
+                Button {
+                    engine.resolveApproval(id: approval.id, allow: true)
+                    Haptics.medium()
+                } label: {
+                    Text("Allow")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(LocallyTheme.accent, in: Capsule())
+                }
+            }
+        }
+        .padding(12)
+        .background(LocallyTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(LocallyTheme.warning.opacity(0.4), lineWidth: 0.8)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
     }
 
     private var sendButtonActive: Bool {

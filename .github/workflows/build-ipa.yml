@@ -65,7 +65,7 @@ jobs:
             exit 65
           fi
 
-      - name: Package unsigned IPA (preserving entitlements info)
+      - name: Package unsigned IPA (embedding entitlements)
         run: |
           set -euo pipefail
           rm -rf Payload LocallyPocket-Unsigned.ipa
@@ -77,6 +77,14 @@ jobs:
           fi
           echo "Found app bundle: $APP_PATH"
           cp -r "$APP_PATH" Payload/
+          APP_NAME=$(basename "$APP_PATH")
+          BIN_NAME="${APP_NAME%.app}"
+          echo "Embedding App/LocallyPocket.entitlements via ad-hoc codesign..."
+          codesign --force --sign - --entitlements App/LocallyPocket.entitlements --timestamp=none "Payload/${APP_NAME}/${BIN_NAME}"
+          codesign -d --entitlements - "Payload/${APP_NAME}/${BIN_NAME}" 2>&1 | tee entitlements-check.txt
+          grep -q "com.apple.developer.kernel.increased-memory-limit" entitlements-check.txt
+          echo "Verified increased-memory-limit entitlement is embedded."
+          rm -f entitlements-check.txt
           zip -qry LocallyPocket-Unsigned.ipa Payload
           ls -lh LocallyPocket-Unsigned.ipa
           rm -rf Payload
