@@ -404,13 +404,15 @@ final class InferenceEngine: ObservableObject {
         let extraContext: [String: any Sendable]? = model.supportsThinking
             ? ["enable_thinking": settings.enableThinking]
             : nil
+        let activeTools = settings.agentModeEnabled ? AgentTools.toolSpecs(for: settings) : []
         let newSession = ChatSession(
             container,
             instructions: effectiveSystemPrompt(),
             history: history,
             generateParameters: makeGenerateParameters(),
             processing: UserInput.Processing(resize: CGSize(width: 768, height: 768)),
-            additionalContext: extraContext
+            additionalContext: extraContext,
+            tools: activeTools.isEmpty ? nil : activeTools
         )
         session = newSession
         sessionConversationID = conversationID
@@ -493,7 +495,8 @@ final class InferenceEngine: ObservableObject {
             var toolSteps: [AgentToolStep] = []
             var tokensPerSec: Double? = nil
             var tokenCount: Int = 0
-            var nextPrompt = displayPrompt
+            var nextPrompt: String? = displayPrompt
+            var nextToolMessage: Chat.Message? = nil
             var nextImages = imageInputs
             let maxSteps = self.settings.agentModeEnabled ? max(1, self.settings.maxAgentSteps) : 1
 
@@ -502,13 +505,22 @@ final class InferenceEngine: ObservableObject {
                     try Task.checkCancellation()
                     var turnRaw = ""
                     var turnTokenCount = 0
+                    var nativeToolCalls: [ParsedToolCall] = []
+                    var rejectionNote: String? = nil
 
-                    let stream = activeSession.streamDetails(
-                        to: nextPrompt,
-                        role: .user,
-                        images: nextImages
-                    )
-                    nextImages = []
+                    let stream: AsyncThrowingStream<Generation, Error>
+                    if let toolMsg = nextToolMessage {
+                        stream = activeSession.streamDetails(to: [toolMsg])
+                        nextToolMessage = nil
+                    } else {
+                        stream = activeSession.streamDetails(
+                            to: nextPrompt ?? displayPrompt,
+                            role: .user,
+                            images: nextImages
+                        )
+                        nextPrompt = nil
+                        nextImages = []
+                    }
 
                     for try await event in stream {
                         try Task.checkCancellation()
@@ -518,8 +530,15 @@ final class InferenceEngine: ObservableObject {
                         case .info(let info):
                             tokensPerSec = info.tokensPerSecond
                             turnTokenCount = info.generationTokenCount
-                        case .toolCall, .rejectedToolCall:
-                            break
+                        case .toolCall(let nativeCall):
+                            nativeToolCalls.append(ParsedToolCall.from(nativeToolCall: nativeCall))
+                        case .rejectedToolCall(let rejection):
+                            if let recovered = ToolCallParser.extractFirst(from: rejection.rawTextPreview) {
+                                nativeToolCalls.append(recovered)
+                            } else {
+                                let nameHint = rejection.toolName.map { " (\($0))" } ?? ""
+                                rejectionNote = "Tool call could not be parsed: \(rejection.reason.rawValue)\(nameHint)."
+                            }
                         @unknown default:
                             break
                         }
@@ -544,9 +563,10 @@ final class InferenceEngine: ObservableObject {
                     let turnParsed = ThinkingSplit.split(rawText: turnRaw, existingReasoning: combinedReasoning)
                     combinedReasoning = turnParsed.reasoning
 
-                    let toolCall = self.settings.agentModeEnabled
+                    let fallbackToolCall = self.settings.agentModeEnabled
                         ? ToolCallParser.extractFirst(from: turnParsed.content)
                         : nil
+                    let toolCall = nativeToolCalls.first ?? fallbackToolCall
 
                     let cleanTurnText = self.settings.agentModeEnabled
                         ? ToolCallParser.stripForDisplay(turnParsed.content)
@@ -556,6 +576,10 @@ final class InferenceEngine: ObservableObject {
                         finalDisplayText = finalDisplayText.isEmpty
                             ? cleanTurnText
                             : finalDisplayText + "\n\n" + cleanTurnText
+                    }
+
+                    if let note = rejectionNote, toolCall == nil, finalDisplayText.isEmpty {
+                        finalDisplayText = note
                     }
 
                     guard let call = toolCall, stepIndex < maxSteps - 1 else {
@@ -618,7 +642,11 @@ final class InferenceEngine: ObservableObject {
                     store.saveAfterStream()
 
                     self.statusText = "Thinking…"
-                    nextPrompt = "<tool_response name=\"\(call.name)\">\n\(result.output)\n</tool_response>"
+                    nextToolMessage = Chat.Message.tool(result.output, id: call.id, name: call.name)
+                }
+
+                if finalDisplayText.isEmpty && combinedReasoning.isEmpty && toolSteps.isEmpty {
+                    finalDisplayText = "(No text returned by model. Try retrying or toggling Thinking mode.)"
                 }
 
                 let elapsed = Date().timeIntervalSince(startedAt)

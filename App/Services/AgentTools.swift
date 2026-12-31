@@ -1,13 +1,28 @@
 import Foundation
 import UIKit
+import MLXLMCommon
 
 struct ParsedToolCall: Equatable {
     var name: String
     var arguments: [String: Any]
     var rawJSON: String
+    var id: String? = nil
 
     static func == (lhs: ParsedToolCall, rhs: ParsedToolCall) -> Bool {
-        lhs.name == rhs.name && lhs.rawJSON == rhs.rawJSON
+        lhs.name == rhs.name && lhs.rawJSON == rhs.rawJSON && lhs.id == rhs.id
+    }
+
+    static func from(nativeToolCall call: ToolCall) -> ParsedToolCall {
+        let args: [String: Any] = call.function.arguments.mapValues { $0.anyValue }
+        let json: String
+        if JSONSerialization.isValidJSONObject(args),
+           let data = try? JSONSerialization.data(withJSONObject: ["name": call.function.name, "arguments": args], options: []),
+           let str = String(data: data, encoding: .utf8) {
+            json = str
+        } else {
+            json = "{\"name\":\"\(call.function.name)\"}"
+        }
+        return ParsedToolCall(name: call.function.name, arguments: args, rawJSON: json, id: call.id)
     }
 
     func stringArg(_ key: String) -> String {
@@ -109,46 +124,135 @@ enum ToolCallParser {
 }
 
 enum AgentTools {
-    static func systemPrompt(for settings: AppSettings) -> String {
-        guard settings.agentModeEnabled else { return "" }
-        var specs: [String] = []
+    private static func makeToolSpec(
+        name: String,
+        description: String,
+        properties: [String: [String: any Sendable]],
+        required: [String]
+    ) -> ToolSpec {
+        let propDict: [String: any Sendable] = properties.mapValues { $0 as any Sendable }
+        let params: [String: any Sendable] = [
+            "type": "object",
+            "properties": propDict,
+            "required": required
+        ]
+        let fn: [String: any Sendable] = [
+            "name": name,
+            "description": description,
+            "parameters": params
+        ]
+        return [
+            "type": "function",
+            "function": fn
+        ]
+    }
+
+    /// Native MLXLMCommon JSON-Schema tool specs so Qwen 3.5's chat template and ToolCallProcessor accept calls.
+    static func toolSpecs(for settings: AppSettings) -> [ToolSpec] {
+        guard settings.agentModeEnabled else { return [] }
+        var specs: [ToolSpec] = []
 
         if settings.enableMemoryTool {
-            specs.append(#"- remember_fact: {"key": "short label", "value": "fact to remember", "category": "preference|profile|project|general"} — save durable facts across chats."#)
-            specs.append(#"- recall_memory: {"query": "keywords"} — search saved persistent memories."#)
-            specs.append(#"- forget_memory: {"query": "key or phrase"} — delete saved memory entries."#)
+            specs.append(makeToolSpec(
+                name: "remember_fact",
+                description: "Save a durable fact, preference, name, or project note across all future chats.",
+                properties: [
+                    "key": ["type": "string", "description": "Short label for the memory"],
+                    "value": ["type": "string", "description": "Fact to remember"],
+                    "category": ["type": "string", "description": "preference, profile, project, or general"]
+                ],
+                required: ["key", "value"]
+            ))
+            specs.append(makeToolSpec(
+                name: "recall_memory",
+                description: "Search saved persistent memories by keyword.",
+                properties: [
+                    "query": ["type": "string", "description": "Keywords to search (empty to list recent)"]
+                ],
+                required: []
+            ))
+            specs.append(makeToolSpec(
+                name: "forget_memory",
+                description: "Delete saved memory entries matching a key or phrase.",
+                properties: [
+                    "query": ["type": "string", "description": "Key or phrase to delete"]
+                ],
+                required: ["query"]
+            ))
         }
+
         if settings.enableWebTool {
-            specs.append(#"- web_search: {"query": "search terms"} — search the live web when online."#)
-            specs.append(#"- fetch_page: {"url": "https://..."} — fetch readable text from a webpage."#)
+            specs.append(makeToolSpec(
+                name: "web_search",
+                description: "Search the live web when online for current events or facts.",
+                properties: [
+                    "query": ["type": "string", "description": "Search query"]
+                ],
+                required: ["query"]
+            ))
+            specs.append(makeToolSpec(
+                name: "fetch_page",
+                description: "Fetch readable text from an http/https webpage URL.",
+                properties: [
+                    "url": ["type": "string", "description": "Full https:// or http:// URL"]
+                ],
+                required: ["url"]
+            ))
         }
+
         if settings.enableDocsTool {
-            specs.append(#"- search_docs: {"query": "keywords"} — search user-imported offline PDFs/notes."#)
-            specs.append(#"- list_docs: {} — list all indexed offline documents."#)
+            specs.append(makeToolSpec(
+                name: "search_docs",
+                description: "Search user-imported offline PDFs, notes, and code files.",
+                properties: [
+                    "query": ["type": "string", "description": "Search keywords"]
+                ],
+                required: ["query"]
+            ))
+            specs.append(makeToolSpec(
+                name: "list_docs",
+                description: "List all indexed offline documents.",
+                properties: [:],
+                required: []
+            ))
         }
+
         if settings.enableJSTool {
-            specs.append(#"- eval_js: {"code": "JavaScript code"} — run math, JSON, or logic deterministically (no DOM/network). Use return or console.log."#)
+            specs.append(makeToolSpec(
+                name: "eval_js",
+                description: "Execute JavaScript deterministically for exact math, compound interest, dates, JSON, or logic (no DOM/network). Use return or console.log.",
+                properties: [
+                    "code": ["type": "string", "description": "JavaScript code to evaluate"]
+                ],
+                required: ["code"]
+            ))
         }
+
         if settings.enableShortcutsTool {
-            specs.append(#"- run_shortcut: {"name": "Exact Shortcut Name", "input": "optional text"} — asks the user for permission before running an Apple Shortcut."#)
+            specs.append(makeToolSpec(
+                name: "run_shortcut",
+                description: "Run an Apple Shortcut by exact name (always asks the user for approval first).",
+                properties: [
+                    "name": ["type": "string", "description": "Exact Shortcut name"],
+                    "input": ["type": "string", "description": "Optional text input"]
+                ],
+                required: ["name"]
+            ))
         }
 
-        guard !specs.isEmpty else { return "" }
+        return specs
+    }
 
+    static func systemPrompt(for settings: AppSettings) -> String {
+        guard settings.agentModeEnabled, !toolSpecs(for: settings).isEmpty else { return "" }
         return """
-        Agent Tool Mode is ON. You have access to these tools:
-        \(specs.joined(separator: "\n"))
-
-        To call a tool, output ONLY a single XML block in this exact format:
-        <tool_call>{"name": "tool_name", "arguments": {"param": "value"}}</tool_call>
-
-        Rules:
-        - Call ONE tool at a time and wait for <tool_response>...</tool_response>.
-        - Use remember_fact when the user shares a lasting preference, name, goal, or asks you to remember something.
-        - Use eval_js for non-trivial math, unit conversions, dates, or data processing instead of estimating.
-        - Use web_search for current events/facts after your training cutoff; cite URLs in your final answer.
-        - Use search_docs when answering questions about the user's imported files.
-        - Never repeat a <tool_call> block once you have enough information—give a clear, concise final answer.
+        You have tools available via your native tool-calling interface.
+        Guidelines:
+        - Call remember_fact when the user shares a lasting preference, name, goal, or asks you to remember something.
+        - Call eval_js for non-trivial math, unit conversions, compound interest, dates, or data processing instead of estimating.
+        - Call web_search for current events or facts after your training cutoff, and cite URLs in your final answer.
+        - Call search_docs when answering questions about the user's imported files.
+        - After receiving a tool response, give a clear, concise final answer to the user.
         """
     }
 
