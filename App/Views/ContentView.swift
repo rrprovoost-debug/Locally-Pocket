@@ -14,6 +14,7 @@ struct ContentView: View {
     @State private var showModelsSheet = false
     @State private var showSettingsSheet = false
     @State private var showAgentSheet = false
+    @State private var showVoiceSheet = false
     @FocusState private var composerFocused: Bool
 
     private let starters: [(icon: String, title: String, prompt: String)] = [
@@ -65,6 +66,11 @@ struct ContentView: View {
                 .environmentObject(engine)
                 .environmentObject(memoryStore)
                 .environmentObject(documentStore)
+        }
+        .fullScreenCover(isPresented: $showVoiceSheet) {
+            VoiceChatView()
+                .environmentObject(engine)
+                .environmentObject(store)
         }
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
@@ -471,6 +477,21 @@ struct ContentView: View {
                             .frame(width: 32, height: 36)
                     }
                     .accessibilityLabel("Toggle thinking mode")
+                }
+
+                if !engine.isGenerating && engine.loadedModelID != nil && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        composerFocused = false
+                        showVoiceSheet = true
+                        Haptics.light()
+                    } label: {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(LocallyTheme.success, in: Circle())
+                    }
+                    .accessibilityLabel("Start voice conversation")
                 }
 
                 Button {
